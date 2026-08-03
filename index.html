@@ -1,0 +1,226 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Marbling Tank — water marbling simulator</title>
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+
+<header class="topbar">
+  <h1>Marbling&nbsp;Tank</h1>
+  <div class="topbar-actions">
+    <button id="undo" title="Undo (Cmd/Ctrl+Z)">Undo</button>
+    <button id="redo" title="Redo (Shift+Cmd/Ctrl+Z)">Redo</button>
+    <button id="clear" class="danger" title="Empty the tank">Clear</button>
+  </div>
+  <div class="stats">
+    <span><b id="opCount">0</b> strokes</span>
+    <span><b id="pointCount">0</b> points</span>
+  </div>
+</header>
+
+<main>
+  <!-- tools -->
+  <nav class="rail">
+    <button class="tool" data-tool="drop" title="Drop (D) — click to drop, drag to size">
+      <span class="glyph">◍</span><span>Drop</span>
+    </button>
+    <button class="tool" data-tool="rake" title="Rake (R) — drag to pull a comb through">
+      <span class="glyph">▤</span><span>Rake</span>
+    </button>
+    <button class="tool" data-tool="wave" title="Wavy rake (W) — a comb with serpentine tines">
+      <span class="glyph">≋</span><span>Wavy</span>
+    </button>
+    <button class="tool" data-tool="stylus" title="Needle (S) — freehand drag through the bath">
+      <span class="glyph">✎</span><span>Needle</span>
+    </button>
+    <button class="tool" data-tool="vortex" title="Vortex (V) — press and circle to wind a swirl">
+      <span class="glyph">🌀</span><span>Vortex</span>
+    </button>
+  </nav>
+
+  <!-- the bath -->
+  <section id="canvasWrap">
+    <canvas id="tank"></canvas>
+    <div id="busy"></div>
+    <div id="toast"></div>
+  </section>
+
+  <!-- settings -->
+  <aside class="panel">
+
+    <div class="group" data-panel="drop">
+      <h2>Drop</h2>
+      <label class="row">
+        <span>Radius</span>
+        <input id="dropRadius" type="range" min="5" max="220" value="55" step="1">
+        <output data-for="dropRadius"></output>
+      </label>
+      <p class="hint">Click to drop at this size, or drag out from the centre to size it by hand. Each drop pushes the colours already floating there outward.</p>
+    </div>
+
+    <div class="group" data-panel="rake wave">
+      <h2>Comb</h2>
+      <label class="row">
+        <span>Spacing</span>
+        <input id="rakeSpacing" type="range" min="8" max="300" value="60" step="1">
+        <output data-for="rakeSpacing"></output>
+      </label>
+      <label class="row">
+        <span>Reach</span>
+        <input id="rakeReach" type="range" min="2" max="120" value="26" step="1">
+        <output data-for="rakeReach"></output>
+      </label>
+      <label class="row">
+        <span>Decay</span>
+        <input id="rakeDecay" type="range" min="0.02" max="0.9" value="0.3" step="0.01">
+        <output data-for="rakeDecay"></output>
+      </label>
+      <label class="check">
+        <input id="rakeSingle" type="checkbox">
+        <span>Single tine (one needle instead of a full comb)</span>
+      </label>
+      <p class="hint">Drag across the tank: direction and length of the drag are the direction and length of the pull. Low decay and small reach give sharp, fine teeth.</p>
+    </div>
+
+    <div class="group" data-panel="wave">
+      <h2>Tine wave</h2>
+      <label class="row">
+        <span>Amplitude</span>
+        <input id="waveAmp" type="range" min="0" max="120" value="34" step="1">
+        <output data-for="waveAmp"></output>
+      </label>
+      <label class="row">
+        <span>Wavelength</span>
+        <input id="waveLen" type="range" min="40" max="600" value="260" step="5">
+        <output data-for="waveLen"></output>
+      </label>
+    </div>
+
+    <div class="group" data-panel="stylus">
+      <h2>Needle</h2>
+      <label class="row">
+        <span>Radius</span>
+        <input id="stylusRadius" type="range" min="2" max="160" value="26" step="1">
+        <output data-for="stylusRadius"></output>
+      </label>
+      <label class="row">
+        <span>Strength</span>
+        <input id="stylusStrength" type="range" min="0.1" max="2" value="1" step="0.05">
+        <output data-for="stylusStrength"></output>
+      </label>
+      <p class="hint">Draw freehand. The bath is dragged along with the point and keeps every mark you make, so slow, deliberate passes read best.</p>
+    </div>
+
+    <div class="group" data-panel="vortex">
+      <h2>Vortex</h2>
+      <label class="row">
+        <span>Radius</span>
+        <input id="vortexRadius" type="range" min="20" max="500" value="150" step="5">
+        <output data-for="vortexRadius"></output>
+      </label>
+      <p class="hint">Press where you want the centre, then circle the pointer around it. Keep going round to wind it tighter.</p>
+    </div>
+
+    <div class="group">
+      <h2>Colour</h2>
+      <div id="palette" class="palette"></div>
+      <div class="row2">
+        <label class="mini">
+          <span>Add</span>
+          <input id="addColor" type="color" value="#3aa0a0">
+        </label>
+        <label class="mini">
+          <span>Order</span>
+          <select id="colorMode">
+            <option value="cycle">Cycle palette</option>
+            <option value="random">Random</option>
+            <option value="fixed">Selected only</option>
+          </select>
+        </label>
+      </div>
+      <p class="hint">Click a swatch to paint with just that colour; right-click to remove it.</p>
+    </div>
+
+    <div class="group">
+      <h2>Patterns</h2>
+      <div class="chips">
+        <button data-preset="stone">Stone</button>
+        <button data-preset="scatter">Scatter</button>
+        <button data-preset="getgel">Gel-git</button>
+        <button data-preset="nonpareil">Nonpareil</button>
+        <button data-preset="chevron">Chevron</button>
+        <button data-preset="feather">Feather</button>
+        <button data-preset="wavy">Wavy</button>
+      </div>
+      <p class="hint">Each pattern is just a recipe of ordinary drops and combs, so you can keep working it afterwards — or undo it stroke by stroke.</p>
+    </div>
+
+    <div class="group">
+      <h2>Bath</h2>
+      <div class="row2">
+        <label class="mini">
+          <span>Size</span>
+          <select id="aspect">
+            <option value="1">Square</option>
+            <option value="0.75">Landscape 4:3</option>
+            <option value="1.3333">Portrait 3:4</option>
+            <option value="0.5625">Wide 16:9</option>
+            <option value="1.4142">A-series</option>
+          </select>
+        </label>
+        <label class="mini">
+          <span>Paper</span>
+          <input id="bgColor" type="color" value="#f3ecdd">
+        </label>
+      </div>
+      <label class="check">
+        <input id="grain" type="checkbox" checked>
+        <span>Paper grain</span>
+      </label>
+    </div>
+
+    <div class="group">
+      <h2>Save</h2>
+      <input id="designName" type="text" placeholder="Design name" autocomplete="off">
+      <div class="chips">
+        <button id="saveDesign" class="primary">Save to gallery</button>
+        <button id="newDesign">New</button>
+      </div>
+      <div class="row2">
+        <label class="mini">
+          <span>PNG size</span>
+          <select id="exportSize">
+            <option value="1000">1000 px</option>
+            <option value="2000" selected>2000 px</option>
+            <option value="3000">3000 px</option>
+            <option value="4000">4000 px</option>
+          </select>
+        </label>
+        <button id="exportPng">Export PNG</button>
+      </div>
+      <div class="chips">
+        <button id="exportJson">Download design</button>
+        <label class="filebtn">
+          Open design…
+          <input id="importJson" type="file" accept="application/json,.json">
+        </label>
+      </div>
+      <p class="hint">Designs are saved as the list of strokes that made them, so a file is a few kilobytes and re-renders crisply at any size.</p>
+    </div>
+
+    <div class="group">
+      <h2>Gallery</h2>
+      <div id="galleryList" class="gallery"></div>
+    </div>
+
+  </aside>
+</main>
+
+<script src="js/marbling.js"></script>
+<script src="js/gallery.js"></script>
+<script src="js/app.js"></script>
+</body>
+</html>
