@@ -3,11 +3,28 @@
  *
  * History is an op list, not a stack of bitmaps: undo replays, save serialises,
  * and export re-runs the same ops at print resolution.
+ *
+ * Two things move the ink. Each tool applies an instantaneous closed-form
+ * displacement (crisp, exact, the classical marbling maps), and it also shoves
+ * momentum into the fluid velocity field, which keeps working the bath for a
+ * few seconds afterwards. The Flow control splits a gesture between the two:
+ * at 0 the water is inert and you get the classical behaviour, turned up the
+ * bath sloshes, sheds vortices behind the needle, and settles.
+ *
+ * Elapsed simulation is recorded in history as `sim` ops, so a design still
+ * replays exactly — including at export resolution, since the fluid grid is a
+ * fixed size in tank units no matter how many pixels are being rendered.
  */
 (function () {
   'use strict';
 
   var UNIT_W = Marbling.UNIT_W;
+
+  var SIM_DT = 1 / 30;        // fixed timestep; recorded step counts replay exactly
+  var SIM_MAX_STEPS = 120;    // 4s; low viscosity needs the room to come to rest
+  var SIM_EPS = 1.5;          // units/sec below which the bath reads as still
+  var RESAMPLE_EVERY = 3;     // re-tessellate every Nth advection step
+  var SPEED_K = 2.2;          // displacement -> initial speed, given the damping
 
   var DEFAULT_PALETTE = [
     '#12263a', '#c0392b', '#e8b04b', '#1e7a6f',
@@ -17,8 +34,10 @@
   var state = {
     aspect: 1,
     bg: '#f3ecdd',
-    grain: true,
+    finish: 'paper',
     tool: 'drop',
+    flow: 0.55,
+    visc: 0.35,
     palette: DEFAULT_PALETTE.slice(),
     colorIndex: 0,
     colorMode: 'cycle',
@@ -30,18 +49,23 @@
   };
 
   var m = new Marbling({ aspect: state.aspect });
+  var fluid = new Fluid(m.unitW, m.unitH);
   var canvas, ctx, wrap;
   var pxW = 0, pxH = 0;
   var grainPattern = null;
   var guide = null;      // transient drag overlay
   var drag = null;
   var groupSeq = 1;      // ties a preset's ops together for undo
+  var building = false;  // an async replay is in flight; input is locked out
 
   /* ------------------------------------------------------------ elements */
 
   function $(id) { return document.getElementById(id); }
   function $$(sel) { return Array.prototype.slice.call(document.querySelectorAll(sel)); }
   function num(id) { return parseFloat($(id).value); }
+
+  // Thin size sloshes for a while; thick size grabs the ink and stops.
+  function damping() { return 0.9 + state.visc * 1.6; }
 
   /* -------------------------------------------------------------- canvas */
 
@@ -67,7 +91,9 @@
     draw();
   }
 
+  var grainCanvas = null;
   function makeGrain() {
+    if (grainCanvas) return grainCanvas;
     var g = document.createElement('canvas');
     g.width = g.height = 220;
     var gc = g.getContext('2d');
@@ -78,38 +104,112 @@
       img.data[i + 3] = 255;
     }
     gc.putImageData(img, 0, 0);
+    grainCanvas = g;
     return g;
   }
 
-  // Paper grain + a soft vignette, so it reads as a marbled sheet rather than
-  // flat vector fills. Applied identically on screen and on export.
-  function overlayPaper(c, w, h) {
-    if (!grainPattern) grainPattern = c.createPattern(makeGrain(), 'repeat');
+  /*
+   * "Paper" is the sheet after it has been lifted and dried; "Wet" is the
+   * surface of the bath, still under a film of water.
+   *
+   * Both are baked into offscreen layers and blitted, because they are
+   * redrawn on every frame of a settling bath and re-rasterising a
+   * full-canvas pattern fill plus two gradients each time costs more than the
+   * whole fluid step. The multiply layer starts white (neutral) and the screen
+   * layer starts black (neutral), so a plain drawImage reproduces the stack.
+   */
+  var overlayCache = null;
+
+  function getOverlay(w, h, finish) {
+    if (overlayCache && overlayCache.w === w && overlayCache.h === h && overlayCache.finish === finish) {
+      return overlayCache;
+    }
+    var mul = document.createElement('canvas');
+    mul.width = w; mul.height = h;
+    var mc = mul.getContext('2d');
+    mc.fillStyle = '#ffffff';
+    mc.fillRect(0, 0, w, h);
+
+    if (finish === 'paper') {
+      mc.globalAlpha = 0.16;
+      mc.fillStyle = mc.createPattern(makeGrain(), 'repeat');
+      mc.fillRect(0, 0, w, h);
+      mc.globalAlpha = 1;
+    } else if (finish === 'wet') {
+      var dp = mc.createLinearGradient(0, 0, w * 0.6, h);
+      dp.addColorStop(0, 'rgba(255,255,255,1)');
+      dp.addColorStop(1, 'rgba(196,206,216,1)');
+      mc.globalAlpha = 0.35;
+      mc.fillStyle = dp;
+      mc.fillRect(0, 0, w, h);
+      mc.globalAlpha = 1;
+    }
+
+    var r = Math.max(w, h);
+    var vg = mc.createRadialGradient(w / 2, h / 2, r * 0.32, w / 2, h / 2, r * 0.78);
+    vg.addColorStop(0, 'rgba(0,0,0,0)');
+    vg.addColorStop(1, finish === 'wet' ? 'rgba(10,22,34,0.30)' : 'rgba(40,28,14,0.24)');
+    mc.fillStyle = vg;
+    mc.fillRect(0, 0, w, h);
+
+    var scr = null;
+    if (finish === 'wet') {
+      // A broad off-centre highlight, the way a still liquid surface catches
+      // the light.
+      scr = document.createElement('canvas');
+      scr.width = w; scr.height = h;
+      var sc = scr.getContext('2d');
+      sc.fillStyle = '#000000';
+      sc.fillRect(0, 0, w, h);
+      var hl = sc.createRadialGradient(w * 0.32, h * 0.22, 0, w * 0.32, h * 0.22, r * 0.85);
+      hl.addColorStop(0, 'rgba(255,255,255,0.20)');
+      hl.addColorStop(0.45, 'rgba(200,225,255,0.06)');
+      hl.addColorStop(1, 'rgba(0,0,0,0)');
+      sc.fillStyle = hl;
+      sc.fillRect(0, 0, w, h);
+    }
+
+    overlayCache = { w: w, h: h, finish: finish, mul: mul, scr: scr };
+    return overlayCache;
+  }
+
+  function applyFinish(c, w, h, finish) {
+    if (finish === 'none') return;
+    var ov = getOverlay(w, h, finish);
     c.save();
     c.setTransform(1, 0, 0, 1, 0, 0);
+    if (ov.scr) {
+      c.globalCompositeOperation = 'screen';
+      c.drawImage(ov.scr, 0, 0);
+    }
     c.globalCompositeOperation = 'multiply';
-    c.globalAlpha = 0.16;
-    c.fillStyle = grainPattern;
-    c.fillRect(0, 0, w, h);
-
-    c.globalCompositeOperation = 'source-over';
-    c.globalAlpha = 1;
-    var r = Math.max(w, h);
-    var vg = c.createRadialGradient(w / 2, h / 2, r * 0.32, w / 2, h / 2, r * 0.78);
-    vg.addColorStop(0, 'rgba(0,0,0,0)');
-    vg.addColorStop(1, 'rgba(40,28,14,0.20)');
-    c.fillStyle = vg;
-    c.fillRect(0, 0, w, h);
+    c.drawImage(ov.mul, 0, 0);
     c.restore();
   }
 
+  /*
+   * Frames drawn mid-gesture or mid-settle are thinned; every frame that comes
+   * to rest is drawn in full. On a heavy bath this is the difference between a
+   * comb that tracks the pointer and one that lags behind it — drawing is by
+   * far the most expensive thing in the loop, and a preview outline a couple of
+   * vertices coarser is not visible while it is moving.
+   */
   function draw() {
     if (!ctx) return;
-    m.render(ctx, pxW, pxH, state.bg);
-    if (state.grain) overlayPaper(ctx, pxW, pxH);
+    var moving = drag !== null || simRaf !== 0;
+    var stride = (moving && m.pointCount > 90000) ? 3 : 1;
+    m.render(ctx, pxW, pxH, state.bg, stride);
+    applyFinish(ctx, pxW, pxH, state.finish);
     if (guide) drawGuide();
     $('pointCount').textContent = m.pointCount.toLocaleString();
-    $('opCount').textContent = state.cursor;
+    $('opCount').textContent = countStrokes();
+  }
+
+  // sim ops are bookkeeping, not gestures — don't count them as strokes.
+  function countStrokes() {
+    var n = 0;
+    for (var i = 0; i < state.cursor; i++) if (state.ops[i].t !== 'sim') n++;
+    return n;
   }
 
   function drawGuide() {
@@ -160,62 +260,256 @@
     ctx.restore();
   }
 
+  /* ------------------------------------------------------------- forcing */
+
+  /*
+   * Give the water the momentum this gesture put into it. The spatial profile
+   * matches each tool's displacement profile, and the magnitude is set so that
+   * a parcel carried by the decaying field travels about as far as the
+   * displacement the tool gave up (SPEED_K ~ 1/decay-time).
+   *
+   * Drops inject nothing on purpose: an expanding disc of ink is exactly the
+   * area-conserving map opDrop already applies, and a radial burst is pure
+   * divergence — the projection would delete it anyway.
+   */
+  function injectImpulse(ff, op) {
+    var gain = op.fl || 0;
+    if (gain <= 0) return;
+
+    if (op.t === 'tine') {
+      var dx = op.x1 - op.x0, dy = op.y1 - op.y0;
+      var M = Math.sqrt(dx * dx + dy * dy);
+      if (M < 0.5) return;
+      var ax = dx / M, ay = dy / M, nx = -ay, ny = ax;
+      var lambda = Math.min(0.999, Math.max(0.001, op.lam));
+      var kk = -Math.log(lambda) / Math.max(0.5, op.al);
+      var cutoff = 9.0 / kk;
+      var spacing = Math.max(1, op.sp);
+      var b0 = nx * op.x0 + ny * op.y0;
+      var waveAmp = op.wa || 0, waveK = (Math.PI * 2) / Math.max(1, op.wl || 1), wavePh = op.wp || 0;
+      var reach = Math.ceil((cutoff + waveAmp) / spacing) + 1;
+      var v0 = M * gain * SPEED_K;
+
+      ff.addImpulse(function (x, y, out) {
+        var pN = nx * x + ny * y;
+        var wob = waveAmp !== 0 ? waveAmp * Math.sin(waveK * (ax * x + ay * y) + wavePh) : 0;
+        var kc = Math.round((pN - b0) / spacing);
+        var lo = op.single ? 0 : kc - reach, hi = op.single ? 0 : kc + reach;
+        var u = 0;
+        for (var t = lo; t <= hi; t++) {
+          var d = pN - (b0 + t * spacing) - wob;
+          if (d < 0) d = -d;
+          if (d > cutoff) continue;
+          u += Math.exp(-kk * d);
+        }
+        out[0] = ax * v0 * u;
+        out[1] = ay * v0 * u;
+      });
+
+    } else if (op.t === 'stylus') {
+      // Same z/(d + z) profile the displacement uses. A compact Gaussian blob
+      // sheds a tidier vortex pair, but it confines the stroke to a narrow
+      // tube — so raising Flow would quietly shrink the needle's reach instead
+      // of just changing when the ink moves.
+      var z = Math.max(2, op.z);
+      var strength = (op.s == null ? 1 : op.s) * gain * SPEED_K;
+      var pts = op.pts;
+      for (var i = 2; i < pts.length; i += 2) {
+        (function (sx, sy, mx, my) {
+          if (mx === 0 && my === 0) return;
+          ff.addImpulse(function (x, y, out) {
+            var ddx = x - sx, ddy = y - sy;
+            var g = z / (Math.sqrt(ddx * ddx + ddy * ddy) + z);
+            out[0] = mx * g;
+            out[1] = my * g;
+          });
+        })(pts[i - 2], pts[i - 1], (pts[i] - pts[i - 2]) * strength, (pts[i + 1] - pts[i - 1]) * strength);
+      }
+
+    } else if (op.t === 'vortex') {
+      var cx = op.x, cy = op.y;
+      var sigma = Math.max(1, op.s), inv2 = 1 / (2 * sigma * sigma);
+      var omega = op.a * gain * SPEED_K;
+      ff.addImpulse(function (x, y, out) {
+        var ddx = x - cx, ddy = y - cy;
+        var env = Math.exp(-(ddx * ddx + ddy * ddy) * inv2);
+        if (env < 0.01) return;
+        out[0] = -ddy * omega * env;
+        out[1] = ddx * omega * env;
+      });
+    }
+  }
+
+  /* ---------------------------------------------------------- replay core */
+
+  /*
+   * Replays an op list into a fresh bath. Runs in time slices so a long replay
+   * (deep undo, or a high-resolution export) can show progress instead of
+   * locking the tab for twenty seconds.
+   */
+  function bathRunner(ops, count, opts) {
+    var mm = new Marbling(opts);
+    var ff = new Fluid(mm.unitW, mm.unitH);
+    var i = 0, simI = 0;
+
+    return {
+      m: mm,
+      fluid: ff,
+      done: function () { return i >= count; },
+      progress: function () { return count ? i / count : 1; },
+      // Run for up to `ms` milliseconds; pass 0 to run to completion.
+      run: function (ms) {
+        var t0 = Date.now();
+        while (i < count) {
+          var op = ops[i];
+          if (op.t === 'sim') {
+            while (simI < op.n) {
+              ff.step(SIM_DT, op.vis, op.dmp);
+              simI++;
+              mm.advect(ff, SIM_DT, simI % RESAMPLE_EVERY === 0);
+              if (ms && Date.now() - t0 > ms) return;
+            }
+            simI = 0;
+            mm.retessellate();
+          } else {
+            mm.applyOp(op);
+            injectImpulse(ff, op);
+          }
+          i++;
+          if (ms && Date.now() - t0 > ms) return;
+        }
+      }
+    };
+  }
+
   /* ------------------------------------------------------------- history */
 
+  var pendingSteps = 0;    // simulated steps not yet written into history
+
+  function flushSim() {
+    if (pendingSteps <= 0) return;
+    var op = { t: 'sim', n: pendingSteps, vis: simVis, dmp: simDmp };
+    // Settling belongs to the stroke that caused it, so they undo together.
+    var prev = state.ops[state.cursor - 1];
+    op.grp = prev ? prev.grp : 's' + (groupSeq++);
+    state.ops.length = state.cursor;
+    state.ops.push(op);
+    state.cursor++;
+    pendingSteps = 0;
+  }
+
   function commit(op) {
+    flushSim();
     if (state.cursor < state.ops.length) state.ops.length = state.cursor;
+    if (op.grp == null) op.grp = 's' + (groupSeq++);
     state.ops.push(op);
     state.cursor++;
     syncHistoryButtons();
   }
 
-  function rebuild() {
-    m = new Marbling({ aspect: state.aspect });
-    for (var i = 0; i < state.cursor; i++) m.applyOp(state.ops[i]);
+  /* Checkpoints ------------------------------------------------------------
+   * With a fluid in the loop, replaying from scratch means re-running every
+   * simulated step, which can take seconds. Keep a few recent snapshots so the
+   * undo people actually use is instant; deeper undo falls back to a replay.
+   */
+  var checkpoints = [];
+  var CHECKPOINT_MAX = 6;
+
+  function pushCheckpoint() {
+    if (m.pointCount > 450000) { checkpoints.length = 0; return; }
+    checkpoints.push({ cursor: state.cursor, mSnap: m.snapshot(), fSnap: fluid.snapshot() });
+    while (checkpoints.length > CHECKPOINT_MAX) checkpoints.shift();
   }
 
-  // A preset is a hundred-odd ops but one gesture as far as the user is
-  // concerned, so ops tagged with the same group id undo and redo together.
+  function restoreCheckpoint(cursor) {
+    for (var i = checkpoints.length - 1; i >= 0; i--) {
+      if (checkpoints[i].cursor === cursor) {
+        m.restore(checkpoints[i].mSnap);
+        fluid.restore(checkpoints[i].fSnap);
+        checkpoints.length = i + 1;    // anything newer is no longer reachable
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function rebuild(then) {
+    var runner = bathRunner(state.ops, state.cursor, { aspect: state.aspect });
+    m = runner.m;
+    fluid = runner.fluid;
+    checkpoints.length = 0;
+    pendingSteps = 0;
+
+    // Cheap replays finish in one slice; long ones animate their progress.
+    runner.run(60);
+    if (runner.done()) {
+      busy(false);
+      draw();
+      if (then) then();
+      return;
+    }
+
+    building = true;
+    busy(true, 'Replaying…');
+    (function slice() {
+      runner.run(60);
+      draw();
+      if (runner.done()) {
+        building = false;
+        busy(false);
+        if (then) then();
+      } else {
+        busy(true, 'Replaying… ' + Math.round(runner.progress() * 100) + '%');
+        setTimeout(slice, 0);
+      }
+    })();
+  }
+
   function undo() {
-    if (state.cursor === 0) return;
+    if (building || state.cursor === 0) return;
+    stopSim();
+    flushSim();
     var g = state.ops[state.cursor - 1].grp;
     if (g == null) state.cursor--;
     else while (state.cursor > 0 && state.ops[state.cursor - 1].grp === g) state.cursor--;
     syncHistoryButtons();
-    scheduleRebuild();
-  }
 
-  // Undo replays from the start, which is slow on a busy tank — coalesce
-  // repeated presses into a single rebuild at the final cursor.
-  var rebuildPending = false;
-  function scheduleRebuild() {
-    if (rebuildPending) return;
-    rebuildPending = true;
-    busy(true, 'Rewinding…');
-    setTimeout(function () {
-      rebuildPending = false;
-      rebuild();
-      busy(false);
+    if (restoreCheckpoint(state.cursor)) {
       draw();
-    }, 16);
+      return;
+    }
+    rebuild();
   }
 
   function redo() {
-    if (state.cursor >= state.ops.length) return;
+    if (building || state.cursor >= state.ops.length) return;
+    stopSim();
     var g = state.ops[state.cursor].grp;
+    var from = state.cursor;
     do {
-      m.applyOp(state.ops[state.cursor]);
       state.cursor++;
     } while (g != null && state.cursor < state.ops.length && state.ops[state.cursor].grp === g);
+
+    var runner = bathRunner(state.ops, state.cursor, { aspect: state.aspect });
+    void from;
+    m = runner.m;
+    fluid = runner.fluid;
+    checkpoints.length = 0;
+    runner.run(0);
     syncHistoryButtons();
+    pushCheckpoint();
     draw();
   }
 
   function clearTank(keepName) {
+    stopSim();
     state.ops = [];
     state.cursor = 0;
+    pendingSteps = 0;
+    checkpoints.length = 0;
     if (!keepName) { state.designId = null; state.designName = 'Untitled'; $('designName').value = ''; }
-    rebuild();
+    m = new Marbling({ aspect: state.aspect });
+    fluid = new Fluid(m.unitW, m.unitH);
     syncHistoryButtons();
     draw();
   }
@@ -223,6 +517,74 @@
   function syncHistoryButtons() {
     $('undo').disabled = state.cursor === 0;
     $('redo').disabled = state.cursor >= state.ops.length;
+  }
+
+  /* --------------------------------------------------------- the sim loop */
+
+  var simRaf = 0, simAcc = 0, simLast = 0, simSteps = 0;
+  var simVis = 0, simDmp = 0;   // frozen for the length of a run
+
+  function startSim() {
+    if (state.flow <= 0) return;
+    if (fluid.maxSpeed() < SIM_EPS) return;
+    simSteps = 0;
+    simVis = state.visc;
+    simDmp = damping();
+    if (simRaf) return;
+    simLast = performance.now();
+    simAcc = 0;
+    $('flowing').classList.add('on');
+    simRaf = requestAnimationFrame(simTick);
+  }
+
+  function stopSim() {
+    if (simRaf) cancelAnimationFrame(simRaf);
+    simRaf = 0;
+    $('flowing').classList.remove('on');
+  }
+
+  function simTick(now) {
+    simRaf = 0;
+    if (drag) {                 // hold the bath still while a gesture is live
+      simLast = now;
+      simRaf = requestAnimationFrame(simTick);
+      return;
+    }
+
+    var dt = Math.min(0.2, (now - simLast) / 1000);
+    simLast = now;
+    simAcc += dt;
+
+    // One step per frame at most. When the machine can keep up, the
+    // accumulator paces the bath to real time; when it can't, the bath simply
+    // settles over more wall-clock seconds instead of lurching two steps at a
+    // time and making the next frame slower still. Either way the recorded
+    // step count is what replays.
+    // Step to keep pace with real time, drawing once per frame. On a heavy
+    // bath, drawing costs far more than stepping, so the bath still settles in
+    // the few seconds it should — you just see fewer frames of it doing so.
+    var ran = 0;
+    while (simAcc >= SIM_DT && ran < 4) {
+      fluid.step(SIM_DT, simVis, simDmp);
+      simSteps++;
+      pendingSteps++;
+      m.advect(fluid, SIM_DT, simSteps % RESAMPLE_EVERY === 0);
+      simAcc -= SIM_DT;
+      ran++;
+    }
+    if (simAcc > SIM_DT) simAcc = SIM_DT;   // never bank unbounded debt
+    if (ran) draw();
+
+    if (simSteps >= SIM_MAX_STEPS || fluid.maxSpeed() < SIM_EPS) {
+      m.retessellate();           // matches the replay path's closing pass
+      stopSim();
+      flushSim();
+      syncHistoryButtons();
+      pushCheckpoint();
+      draw();
+      return;
+    }
+    simRaf = requestAnimationFrame(simTick);
   }
 
   /* --------------------------------------------------------------- color */
@@ -275,7 +637,11 @@
 
   /* --------------------------------------------------------- drag  logic */
 
+  // How much of a gesture is delivered instantly versus handed to the water.
+  function instantK() { return 1 - state.flow * 0.65; }
+
   function onDown(e) {
+    if (building) return;
     if (e.button !== 0 && e.pointerType === 'mouse') return;
     canvas.setPointerCapture(e.pointerId);
     var p = toUnits(e);
@@ -285,6 +651,7 @@
     if (state.tool === 'drop') {
       drag.color = nextColor();
       drag.r = num('dropRadius');
+      drag.seed = (Math.random() * 0xffffffff) >>> 0;
       previewDrop();
     } else if (state.tool === 'stylus') {
       drag.pts = [p.x, p.y];
@@ -314,7 +681,10 @@
       var mx = p.x - drag.last.x, my = p.y - drag.last.y;
       if (mx * mx + my * my < 1) return;
       drag.pts.push(p.x, p.y);
-      m.opStylus({ pts: [drag.last.x, drag.last.y, p.x, p.y], z: num('stylusRadius'), s: num('stylusStrength') });
+      m.opStylus({
+        pts: [drag.last.x, drag.last.y, p.x, p.y],
+        z: num('stylusRadius'), s: num('stylusStrength'), k: instantK()
+      });
       drag.last = p;
       draw();
 
@@ -334,7 +704,7 @@
       }
       drag.last = p;
       m.restore(drag.snap);
-      m.opVortex({ x: drag.start.x, y: drag.start.y, a: drag.theta, s: num('vortexRadius') });
+      m.opVortex(vortexOp(drag));
       guide = { kind: 'vortex', x: drag.start.x, y: drag.start.y, s: num('vortexRadius') };
       draw();
 
@@ -347,27 +717,29 @@
     }
   }
 
-  function onUp(e) {
+  function onUp() {
     if (!drag) return;
     var p = drag.last;
 
     if (drag.tool === 'drop') {
       m.restore(drag.snap);
-      applyAndCommit({ t: 'drop', x: drag.start.x, y: drag.start.y, r: drag.r, c: drag.color });
+      applyAndCommit({
+        t: 'drop', x: drag.start.x, y: drag.start.y, r: drag.r, c: drag.color,
+        wob: num('dropWobble'), sd: drag.seed
+      });
 
     } else if (drag.tool === 'stylus') {
+      m.restore(drag.snap);
       if (drag.pts.length >= 4) {
-        m.restore(drag.snap);
-        applyAndCommit({ t: 'stylus', pts: drag.pts, z: num('stylusRadius'), s: num('stylusStrength') });
-      } else {
-        m.restore(drag.snap);
+        applyAndCommit({
+          t: 'stylus', pts: drag.pts, z: num('stylusRadius'), s: num('stylusStrength'),
+          k: instantK(), fl: state.flow
+        });
       }
 
     } else if (drag.tool === 'vortex') {
       m.restore(drag.snap);
-      if (Math.abs(drag.theta) > 0.01) {
-        applyAndCommit({ t: 'vortex', x: drag.start.x, y: drag.start.y, a: drag.theta, s: num('vortexRadius') });
-      }
+      if (Math.abs(drag.theta) > 0.01) applyAndCommit(vortexOp(drag));
 
     } else {
       m.restore(drag.snap);
@@ -377,11 +749,16 @@
     drag = null;
     guide = null;
     draw();
+    startSim();
+    if (!simRaf) pushCheckpoint();
   }
 
   function previewDrop() {
     m.restore(drag.snap);
-    m.opDrop({ x: drag.start.x, y: drag.start.y, r: drag.r, c: drag.color });
+    m.opDrop({
+      x: drag.start.x, y: drag.start.y, r: drag.r, c: drag.color,
+      wob: num('dropWobble'), sd: drag.seed
+    });
     guide = { kind: 'circle', x: drag.start.x, y: drag.start.y, r: drag.r };
     draw();
   }
@@ -390,7 +767,7 @@
     var op = {
       t: 'tine', x0: a.x, y0: a.y, x1: b.x, y1: b.y,
       sp: num('rakeSpacing'), lam: num('rakeDecay'), al: num('rakeReach'),
-      single: $('rakeSingle').checked
+      single: $('rakeSingle').checked, k: instantK(), fl: state.flow
     };
     if (state.tool === 'wave') {
       op.wa = num('waveAmp');
@@ -400,15 +777,25 @@
     return op;
   }
 
+  function vortexOp(d) {
+    return {
+      t: 'vortex', x: d.start.x, y: d.start.y, a: d.theta,
+      s: num('vortexRadius'), k: instantK(), fl: state.flow
+    };
+  }
+
   function applyAndCommit(op) {
     m.applyOp(op);
+    injectImpulse(fluid, op);
     commit(op);
   }
 
   /* ------------------------------------------------------------- presets */
 
   // Traditional patterns are just recipes of the same ops, so they land in
-  // history and stay editable afterwards.
+  // history and stay editable afterwards. They run purely kinematically
+  // (k = 1, no impulse): a marbler combing a nonpareil works against a settled
+  // bath, and a hundred settling passes would take a hundred times as long.
   function runPreset(name) {
     var H = UNIT_W * state.aspect;
     var ops = [];
@@ -422,7 +809,10 @@
       var area = 0;
       while (area < target) {
         var r = 55 + Math.random() * 55;
-        ops.push({ t: 'drop', x: Math.random() * UNIT_W, y: Math.random() * H, r: r, c: nextColor() });
+        ops.push({
+          t: 'drop', x: Math.random() * UNIT_W, y: Math.random() * H, r: r, c: nextColor(),
+          wob: 0.035, sd: (Math.random() * 0xffffffff) >>> 0
+        });
         area += Math.PI * r * r;
       }
     }
@@ -432,7 +822,10 @@
         stoneBase(ops, 2.8);
       } else {
         for (i = 0; i < 24; i++) {
-          ops.push({ t: 'drop', x: Math.random() * UNIT_W, y: Math.random() * H, r: 70 + Math.random() * 60, c: nextColor() });
+          ops.push({
+            t: 'drop', x: Math.random() * UNIT_W, y: Math.random() * H, r: 70 + Math.random() * 60,
+            c: nextColor(), wob: 0.05, sd: (Math.random() * 0xffffffff) >>> 0
+          });
         }
       }
 
@@ -474,6 +867,7 @@
       ops.push({ t: 'tine', x0: UNIT_W / 2, y0: 0, x1: UNIT_W / 2, y1: 70, sp: 42, lam: 0.3, al: 16, single: false, wa: 34, wl: 260, wp: 1.6 });
     }
 
+    stopSim();
     var grp = 'p' + (groupSeq++);
     busy(true, 'Working the bath…');
     setTimeout(function () {
@@ -482,27 +876,49 @@
         applyAndCommit(ops[k]);
       }
       busy(false);
+      checkpoints.length = 0;
+      pushCheckpoint();
       draw();
     }, 16);
   }
 
   /* -------------------------------------------------------------- export */
 
-  function renderToCanvas(pxWidth) {
+  // Replay at a finer vertex spacing so a big export isn't a coarse polygon
+  // blow-up of the on-screen geometry. Sliced, because with a fluid in the
+  // history this can run for a while.
+  function renderToCanvasAsync(pxWidth, onDone) {
     var w = Math.round(pxWidth);
     var h = Math.round(pxWidth * state.aspect);
+    var target = Math.max(0.35, UNIT_W / w * 1.4);
+    var runner = bathRunner(state.ops, state.cursor, {
+      aspect: state.aspect, maxSeg: target, pointBudget: 2600000
+    });
+
+    (function slice() {
+      runner.run(70);
+      if (!runner.done()) {
+        busy(true, 'Rendering ' + w + 'px… ' + Math.round(runner.progress() * 100) + '%');
+        setTimeout(slice, 0);
+        return;
+      }
+      var c = document.createElement('canvas');
+      c.width = w; c.height = h;
+      var cc = c.getContext('2d');
+      runner.m.render(cc, w, h, state.bg);
+      applyFinish(cc, w, h, state.finish);
+      onDone(c);
+    })();
+  }
+
+  // Small synchronous render, for gallery thumbnails.
+  function renderThumb(pxWidth) {
+    var w = Math.round(pxWidth), h = Math.round(pxWidth * state.aspect);
     var c = document.createElement('canvas');
     c.width = w; c.height = h;
     var cc = c.getContext('2d');
-
-    // Replay at a finer vertex spacing so a big export isn't a coarse polygon
-    // blow-up of the on-screen geometry.
-    var target = Math.max(0.35, UNIT_W / w * 1.4);
-    var hi = Marbling.replay(state.ops.slice(0, state.cursor), {
-      aspect: state.aspect, maxSeg: target, pointBudget: 2600000
-    });
-    hi.render(cc, w, h, state.bg);
-    if (state.grain) overlayPaper(cc, w, h);
+    m.render(cc, w, h, state.bg);
+    applyFinish(cc, w, h, state.finish);
     return c;
   }
 
@@ -520,19 +936,19 @@
   }
 
   function exportPng() {
+    if (building) return;
     var size = parseInt($('exportSize').value, 10);
+    stopSim();
+    building = true;
     busy(true, 'Rendering ' + size + 'px…');
     setTimeout(function () {
-      try {
-        var c = renderToCanvas(size);
+      renderToCanvasAsync(size, function (c) {
         c.toBlob(function (blob) {
           download(URL.createObjectURL(blob), safeName() + '-' + size + '.png');
+          building = false;
           busy(false);
         }, 'image/png');
-      } catch (err) {
-        busy(false);
-        alert('Export failed: ' + err.message);
-      }
+      });
     }, 16);
   }
 
@@ -542,7 +958,9 @@
       name: state.designName,
       aspect: state.aspect,
       bg: state.bg,
-      grain: state.grain,
+      finish: state.finish,
+      flow: state.flow,
+      visc: state.visc,
       palette: state.palette,
       ops: state.ops.slice(0, state.cursor)
     };
@@ -553,9 +971,13 @@
       alert('That file is not a marbling design.');
       return;
     }
+    stopSim();
     state.aspect = data.aspect || 1;
     state.bg = data.bg || state.bg;
-    state.grain = data.grain !== false;
+    // Designs written before the fluid existed carry a `grain` flag instead.
+    state.finish = data.finish || (data.grain === false ? 'none' : 'paper');
+    if (data.flow != null) state.flow = data.flow;
+    if (data.visc != null) state.visc = data.visc;
     if (Array.isArray(data.palette) && data.palette.length) state.palette = data.palette.slice();
     state.ops = data.ops;
     state.cursor = data.ops.length;
@@ -565,16 +987,17 @@
 
     $('aspect').value = String(state.aspect);
     $('bgColor').value = state.bg;
-    $('grain').checked = state.grain;
+    $('finish').value = state.finish;
+    $('flow').value = state.flow;
+    $('visc').value = state.visc;
+    $$('input[type=range]').forEach(function (r) { r.dispatchEvent(new Event('input')); });
     $('designName').value = state.designName;
     renderPalette();
     syncHistoryButtons();
 
     busy(true, 'Replaying design…');
     setTimeout(function () {
-      rebuild();
-      busy(false);
-      resize();
+      rebuild(function () { resize(); });
     }, 16);
   }
 
@@ -590,12 +1013,11 @@
     state.designName = name;
     if (!state.designId) state.designId = Gallery.newId();
 
-    var thumbCanvas = renderToCanvas(320);
     var entry = {
       id: state.designId,
       name: name,
       savedAt: Date.now(),
-      thumb: thumbCanvas.toDataURL('image/jpeg', 0.72),
+      thumb: renderThumb(320).toDataURL('image/jpeg', 0.72),
       data: serialize()
     };
 
@@ -669,8 +1091,7 @@
     state.tool = t;
     $$('.tool').forEach(function (b) { b.classList.toggle('active', b.dataset.tool === t); });
     $$('[data-panel]').forEach(function (p) {
-      var forTools = p.dataset.panel.split(' ');
-      p.hidden = forTools.indexOf(t) === -1;
+      p.hidden = p.dataset.panel.split(' ').indexOf(t) === -1;
     });
     canvas.dataset.tool = t;
   }
@@ -692,7 +1113,7 @@
       b.addEventListener('click', function () { selectTool(b.dataset.tool); });
     });
     $$('[data-preset]').forEach(function (b) {
-      b.addEventListener('click', function () { runPreset(b.dataset.preset); });
+      b.addEventListener('click', function () { if (!building) runPreset(b.dataset.preset); });
     });
 
     $('undo').addEventListener('click', undo);
@@ -711,11 +1132,18 @@
       renderPalette();
     });
     $('bgColor').addEventListener('input', function (e) { state.bg = e.target.value; draw(); });
-    $('grain').addEventListener('change', function (e) { state.grain = e.target.checked; draw(); });
+    $('finish').addEventListener('change', function (e) { state.finish = e.target.value; draw(); });
+    $('flow').addEventListener('input', function (e) { state.flow = parseFloat(e.target.value); });
+    $('visc').addEventListener('input', function (e) {
+      if (simRaf) { flushSim(); syncHistoryButtons(); }   // bank steps at the old thickness
+      state.visc = parseFloat(e.target.value);
+      simVis = state.visc;
+      simDmp = damping();
+    });
     $('aspect').addEventListener('change', function (e) {
       state.aspect = parseFloat(e.target.value);
-      rebuild();      // ops are in units, so a taller tank just re-runs them
-      resize();
+      stopSim();
+      rebuild(function () { resize(); });   // ops are in units, so a taller tank just re-runs them
     });
 
     $('exportPng').addEventListener('click', exportPng);
@@ -752,7 +1180,7 @@
       var mod = e.metaKey || e.ctrlKey;
       if (mod && e.key.toLowerCase() === 'z') {
         e.preventDefault();
-        e.shiftKey ? redo() : undo();
+        if (e.shiftKey) redo(); else undo();
         return;
       }
       var map = { d: 'drop', r: 'rake', w: 'wave', s: 'stylus', v: 'vortex' };
@@ -766,6 +1194,9 @@
 
     window.addEventListener('resize', resize);
 
+    $('flow').value = state.flow;
+    $('visc').value = state.visc;
+    $('finish').value = state.finish;
     renderPalette();
     renderGallery();
     selectTool('drop');

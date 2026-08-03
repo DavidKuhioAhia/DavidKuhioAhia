@@ -87,6 +87,22 @@
    *
    *     P' = C + (P - C) * sqrt(1 + r^2 / |P - C|^2)
    */
+  // Ops carry an optional strength multiplier `k`. It is how the UI splits a
+  // gesture between an instantaneous pull and a shove into the fluid field:
+  // k = 1 is the old purely kinematic behaviour, k < 1 leaves the rest of the
+  // motion to be delivered by the water over the following seconds.
+  function kOf(op) { return op.k == null ? 1 : op.k; }
+
+  // Small deterministic PRNG so a drop's wobble is baked into its seed and
+  // replays identically.
+  function rng(seed) {
+    var s = (seed >>> 0) || 1;
+    return function () {
+      s = (Math.imul(s, 1664525) + 1013904223) >>> 0;
+      return s / 4294967296;
+    };
+  }
+
   Marbling.prototype.opDrop = function (op) {
     var cx = op.x, cy = op.y, r = Math.abs(op.r);
     if (r < 0.2) return;
@@ -103,10 +119,29 @@
 
     var n = Math.max(64, Math.min(3000, Math.ceil(2 * Math.PI * r / this.maxSeg)));
     var xs = new Float64Array(n), ys = new Float64Array(n);
+
+    // A drop of ink hitting size isn't a perfect disc — surface tension and
+    // the impact leave it lobed. A few low harmonics on the radius read as
+    // organic without disturbing the area meaningfully.
+    var wob = op.wob || 0, harm = null;
+    if (wob > 0) {
+      var rand = rng(op.sd || 1);
+      harm = [];
+      for (var q = 0; q < 3; q++) {
+        harm.push({ m: 2 + Math.floor(rand() * 4), a: wob * (0.4 + rand() * 0.6), p: rand() * Math.PI * 2 });
+      }
+    }
+
     for (var i = 0; i < n; i++) {
       var a = (i / n) * Math.PI * 2;
-      xs[i] = cx + Math.cos(a) * r;
-      ys[i] = cy + Math.sin(a) * r;
+      var rr = r;
+      if (harm) {
+        for (var q2 = 0; q2 < harm.length; q2++) {
+          rr += r * harm[q2].a * Math.sin(harm[q2].m * a + harm[q2].p);
+        }
+      }
+      xs[i] = cx + Math.cos(a) * rr;
+      ys[i] = cy + Math.sin(a) * rr;
     }
     this.drops.push({ color: op.c, n: n, xs: xs, ys: ys });
     this._resample();
@@ -124,10 +159,12 @@
    */
   Marbling.prototype.opTine = function (op) {
     var dx = op.x1 - op.x0, dy = op.y1 - op.y0;
-    var M = Math.sqrt(dx * dx + dy * dy);
-    if (M < 0.5) return;
+    var dragLen = Math.sqrt(dx * dx + dy * dy);
+    if (dragLen < 0.5) return;
+    var M = dragLen * kOf(op);
+    if (Math.abs(M) < 1e-4) return;
 
-    var ax = dx / M, ay = dy / M;      // travel direction
+    var ax = dx / dragLen, ay = dy / dragLen;   // travel direction
     var nx = -ay, ny = ax;             // across the comb
     var lambda = Math.min(0.999, Math.max(0.001, op.lam));
     var alpha = Math.max(0.5, op.al);
@@ -186,7 +223,8 @@
     var pts = op.pts;
     if (!pts || pts.length < 4) return;
     var z = Math.max(0.5, op.z);
-    var strength = op.s == null ? 1 : op.s;
+    var strength = (op.s == null ? 1 : op.s) * kOf(op);
+    if (Math.abs(strength) < 1e-4) return;
 
     for (var i = 2; i < pts.length; i += 2) {
       var sx = pts[i - 2], sy = pts[i - 1];
@@ -212,7 +250,7 @@
    * a needle makes when you spin it in place.
    */
   Marbling.prototype.opVortex = function (op) {
-    var cx = op.x, cy = op.y, theta = op.a;
+    var cx = op.x, cy = op.y, theta = op.a * kOf(op);
     var sigma = Math.max(1, op.s);
     var inv = 1 / (2 * sigma * sigma);
 
@@ -312,10 +350,22 @@
     if (total > this.pointBudget) this.maxSeg *= 1.3;
   };
 
+  // Force a re-tessellation pass without moving anything, so a simulation run
+  // can end on the same geometry the replay path produces.
+  Marbling.prototype.retessellate = function () { this._resample(); };
+
   /* ------------------------------------------------------------ rendering */
 
-  Marbling.prototype.render = function (ctx, pxW, pxH, bg) {
+  /*
+   * `stride` draws only every Nth vertex. canvas2d spends its time per path
+   * vertex rather than per pixel, so this is the one lever that meaningfully
+   * changes draw cost. It is for preview frames of a bath in motion, where a
+   * slightly coarser outline is invisible; every frame that matters — at rest,
+   * on export, in a thumbnail — is drawn at stride 1.
+   */
+  Marbling.prototype.render = function (ctx, pxW, pxH, bg, stride) {
     var sx = pxW / this.unitW, sy = pxH / this.unitH;
+    var st = stride > 1 ? Math.floor(stride) : 1;
     ctx.save();
     ctx.setTransform(sx, 0, 0, sy, 0, 0);
     ctx.fillStyle = bg;
@@ -323,9 +373,11 @@
 
     for (var i = 0; i < this.drops.length; i++) {
       var d = this.drops[i], xs = d.xs, ys = d.ys, n = d.n;
+      // Never thin a curve down to a shape it no longer resembles.
+      var s = (st > 1 && n >= st * 12) ? st : 1;
       ctx.beginPath();
       ctx.moveTo(xs[0], ys[0]);
-      for (var j = 1; j < n; j++) ctx.lineTo(xs[j], ys[j]);
+      for (var j = s; j < n; j += s) ctx.lineTo(xs[j], ys[j]);
       ctx.closePath();
       ctx.fillStyle = d.color;
       ctx.fill();
@@ -333,15 +385,59 @@
     ctx.restore();
   };
 
-  /* -------------------------------------------------------------- replay */
+  /* ----------------------------------------------------------- advection */
 
-  // Rebuild geometry from an op list. Deterministic, so undo is just "replay
-  // one op fewer", and a saved design is a few kB of ops rather than megabytes
-  // of vertices — and can be re-rendered at any resolution.
-  Marbling.replay = function (ops, opts) {
-    var m = new Marbling(opts);
-    for (var i = 0; i < ops.length; i++) m.applyOp(ops[i]);
-    return m;
+  /*
+   * Carry every vertex along the fluid's velocity field for dt seconds. This
+   * is what makes the bath behave like liquid rather than like a sequence of
+   * instantaneous warps: momentum left in the field after a stroke keeps
+   * working the ink, sheds vortices and slowly settles.
+   *
+   * Midpoint (RK2) integration — plain Euler visibly cuts corners in a
+   * swirling field and shrinks vortices.
+   */
+  /*
+   * Hand-inlined rather than going through _apply + fluid.sample. This runs on
+   * every vertex on every simulated step — a quarter of a million points at 30
+   * steps a second — and the per-point closure call plus the out[] round trip
+   * cost more than the interpolation itself.
+   */
+  Marbling.prototype.advect = function (fluid, dt, resample) {
+    var u = fluid.u, v = fluid.v, nx = fluid.nx;
+    var invH = 1 / fluid.h, half = dt * 0.5;
+    var maxI = fluid.nx - 1.5, maxJ = fluid.ny - 1.5;
+    var di, p, ci, cj, i0, j0, s0, s1, t0, t1, a, b, c, e, vx, vy;
+
+    for (di = 0; di < this.drops.length; di++) {
+      var d = this.drops[di], xs = d.xs, ys = d.ys, n = d.n;
+      for (p = 0; p < n; p++) {
+        var px = xs[p], py = ys[p];
+
+        ci = px * invH + 0.5; cj = py * invH + 0.5;
+        if (ci < 0.5) ci = 0.5; else if (ci > maxI) ci = maxI;
+        if (cj < 0.5) cj = 0.5; else if (cj > maxJ) cj = maxJ;
+        i0 = ci | 0; j0 = cj | 0;
+        s1 = ci - i0; s0 = 1 - s1; t1 = cj - j0; t0 = 1 - t1;
+        a = i0 + j0 * nx; b = a + nx; c = a + 1; e = c + nx;
+        vx = s0 * (t0 * u[a] + t1 * u[b]) + s1 * (t0 * u[c] + t1 * u[e]);
+        vy = s0 * (t0 * v[a] + t1 * v[b]) + s1 * (t0 * v[c] + t1 * v[e]);
+
+        // Midpoint: re-sample half a step downstream (RK2).
+        ci = (px + vx * half) * invH + 0.5;
+        cj = (py + vy * half) * invH + 0.5;
+        if (ci < 0.5) ci = 0.5; else if (ci > maxI) ci = maxI;
+        if (cj < 0.5) cj = 0.5; else if (cj > maxJ) cj = maxJ;
+        i0 = ci | 0; j0 = cj | 0;
+        s1 = ci - i0; s0 = 1 - s1; t1 = cj - j0; t0 = 1 - t1;
+        a = i0 + j0 * nx; b = a + nx; c = a + 1; e = c + nx;
+        vx = s0 * (t0 * u[a] + t1 * u[b]) + s1 * (t0 * u[c] + t1 * u[e]);
+        vy = s0 * (t0 * v[a] + t1 * v[b]) + s1 * (t0 * v[c] + t1 * v[e]);
+
+        xs[p] = px + vx * dt;
+        ys[p] = py + vy * dt;
+      }
+    }
+    if (resample) this._resample();
   };
 
   global.Marbling = Marbling;

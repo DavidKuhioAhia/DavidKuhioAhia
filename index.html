@@ -44,6 +44,7 @@
   <!-- the bath -->
   <section id="canvasWrap">
     <canvas id="tank"></canvas>
+    <div id="flowing"><span class="ripple"></span>flowing</div>
     <div id="busy"></div>
     <div id="toast"></div>
   </section>
@@ -58,7 +59,12 @@
         <input id="dropRadius" type="range" min="5" max="220" value="55" step="1">
         <output data-for="dropRadius"></output>
       </label>
-      <p class="hint">Click to drop at this size, or drag out from the centre to size it by hand. Each drop pushes the colours already floating there outward.</p>
+      <label class="row">
+        <span>Wobble</span>
+        <input id="dropWobble" type="range" min="0" max="0.2" value="0.04" step="0.005">
+        <output data-for="dropWobble"></output>
+      </label>
+      <p class="hint">Click to drop at this size, or drag out from the centre to size it by hand. Each drop pushes the colours already floating there outward. Wobble breaks up the perfect disc the way surface tension does.</p>
     </div>
 
     <div class="group" data-panel="rake wave">
@@ -155,7 +161,22 @@
         <button data-preset="feather">Feather</button>
         <button data-preset="wavy">Wavy</button>
       </div>
-      <p class="hint">Each pattern is just a recipe of ordinary drops and combs, so you can keep working it afterwards — or undo it stroke by stroke.</p>
+      <p class="hint">Each pattern is just a recipe of ordinary drops and combs, so you can keep working it by hand afterwards, and each undoes as a single step. Patterns comb a settled bath, so they ignore Flow — pick one up with the tools to set it moving.</p>
+    </div>
+
+    <div class="group">
+      <h2>Water</h2>
+      <label class="row">
+        <span>Flow</span>
+        <input id="flow" type="range" min="0" max="1" value="0.55" step="0.05">
+        <output data-for="flow"></output>
+      </label>
+      <label class="row">
+        <span>Viscosity</span>
+        <input id="visc" type="range" min="0" max="1" value="0.35" step="0.05">
+        <output data-for="visc"></output>
+      </label>
+      <p class="hint">Flow decides how much of a stroke the water carries rather than the tool placing outright. At&nbsp;0 the bath is inert and every mark lands instantly. Turned up, momentum keeps working the ink for a few seconds after you let go — wakes trail the needle, combed lines curl. Viscosity is how thick the size is: high settles sooner and smears softer.</p>
     </div>
 
     <div class="group">
@@ -176,9 +197,13 @@
           <input id="bgColor" type="color" value="#f3ecdd">
         </label>
       </div>
-      <label class="check">
-        <input id="grain" type="checkbox" checked>
-        <span>Paper grain</span>
+      <label class="mini">
+        <span>Finish</span>
+        <select id="finish">
+          <option value="paper">Paper — lifted and dried</option>
+          <option value="wet">Wet — still on the bath</option>
+          <option value="none">None</option>
+        </select>
       </label>
     </div>
 
@@ -219,6 +244,7 @@
   </aside>
 </main>
 
+<script src="js/fluid.js"></script>
 <script src="js/marbling.js"></script>
 <script src="js/gallery.js"></script>
 <script src="js/app.js"></script>
